@@ -645,6 +645,7 @@ class VideoChatV3_2:
         self.sharing_screen = False
         self.camera_on = True
         self.muted = False
+        self.room_open = False   # "room of one": auto-accept incoming while True
 
         # v4 remote-control plumbing
         self.mouse = _MouseController() if HAVE_PYNPUT else None
@@ -932,6 +933,13 @@ class VideoChatV3_2:
             "   Pick a contact → Call (or double-click).  They ring and see your name;\n"
             "   on Answer, video + audio connect automatically.  Chat works as soon as\n"
             "   you're connected, even before video.\n\n"
+            "TWO WAYS TO CONNECT (1:1)\n"
+            "   A) Direct ring — click the OTHER person's link (or Call them). Their app\n"
+            "      rings; they click Accept. (Teams-style.)\n"
+            "   B) Open a room — click YOUR OWN link, or select yourself → Call. Your room\n"
+            "      opens and listens. Forward the link; while the room is open, whoever\n"
+            "      clicks it JOINS AUTOMATICALLY (no Accept). Press “Close Room” (the Hang\n"
+            "      Up button) to stop waiting. The same button ends a live call.\n\n"
             "EMAIL INVITE + CLICK-TO-CALL LINK  (like a Teams / Zoom link)\n"
             "   Select a contact → ✉ Email (or right-click → Send Email).  A pre-filled\n"
             "   email draft opens with a proposed time and a one2one:// link.  Hit Send.\n"
@@ -1194,9 +1202,10 @@ class VideoChatV3_2:
         if p is None:
             messagebox.showinfo("Call", "Pick a contact first."); return
         if p.get("is_self"):
-            messagebox.showinfo("That's you",
-                "That contact is you. Your app is already the open room — have the other "
-                "person Call you or click your link to join."); return
+            # Selecting yourself + Call opens your "room of one". Close it with the
+            # Hang Up / Close Room button.
+            self._open_my_room()
+            return
         host = (p.get("public_ip") or p.get("lan_ip") or "").strip()
         if not host:
             messagebox.showinfo("Call",
@@ -1207,6 +1216,15 @@ class VideoChatV3_2:
         except Exception:
             port = PORT_DEFAULT
         self._place_call(host, port, p.get("nick") or p.get("name") or host)
+
+    def _open_my_room(self):
+        """Open your 'room of one' — the app stays listening and auto-accepts the
+        next person who calls/clicks your link (no Accept prompt)."""
+        self.room_open = True
+        self._show_window()
+        self.set_status("Room OPEN — the other person joins automatically when they "
+                        "click your link or Call you. (Press “Close Room” to stop.)")
+        self._update_controls()
 
     def _email_selected(self):
         p = self._selected_profile()
@@ -1335,9 +1353,17 @@ class VideoChatV3_2:
         self._upsert_peer({"name": name, "nick": nick, "email": email,
                            "public_ip": host, "port": port}, host)
         me = self.self_profile() or {}
-        if host and host == (me.get("public_ip") or ""):
-            messagebox.showinfo("That's your own link",
-                "This link points to your own address — nothing to call."); return
+        my_ips = (me.get("public_ip") or "", me.get("lan_ip") or "",
+                  self.local_ip, "127.0.0.1", "localhost")
+        if host and host in my_ips:
+            # Your OWN link -> open your "room of one" and wait. While the room is
+            # open, whoever clicks your link joins AUTOMATICALLY (no Accept needed).
+            self._open_my_room()
+            messagebox.showinfo("Your room is open",
+                "You're ready and listening.\n\nForward this link to whoever you want to "
+                "join. While your room is open, they'll join automatically the moment they "
+                "click it — no need for you to answer.")
+            return
         self.set_status(f"Joining {nick or name or host} from link…")
         self._place_call(host, port, nick or name or host)
 
@@ -1559,17 +1585,23 @@ class VideoChatV3_2:
             except Exception: pass
             self._safe_close(conn); return
 
-        self._start_ring()
-        result = {}; ev = threading.Event()
+        if self.room_open:
+            # Room-of-one mode: auto-join an incoming call (no Accept needed).
+            self.log("system", f"{name} is joining your open room…")
+            accepted = True
+        else:
+            self._start_ring()
+            result = {}; ev = threading.Event()
 
-        def ask():
-            who = name + (f" ({email})" if email else "")
-            result["ok"] = messagebox.askyesno("Incoming call",
-                f"Incoming call from {who}\nfrom {addr[0]}\n\nAnswer?")
-            ev.set()
-        self.root.after(0, ask); ev.wait(); self._stop_ring()
+            def ask():
+                who = name + (f" ({email})" if email else "")
+                result["ok"] = messagebox.askyesno("Incoming call",
+                    f"Incoming call from {who}\nfrom {addr[0]}\n\nAnswer?")
+                ev.set()
+            self.root.after(0, ask); ev.wait(); self._stop_ring()
+            accepted = result.get("ok")
 
-        if result.get("ok"):
+        if accepted:
             try:
                 myhello = json.dumps(self._my_hello()).encode("utf-8")
                 send_frame(conn, T_HELLO, myhello)
@@ -1650,6 +1682,7 @@ class VideoChatV3_2:
             except Exception: pass
             self._safe_close(conn); return
 
+        self.room_open = False   # a joiner arrived -> the open room is now in use
         peer_id = self._next_id; self._next_id += 1
         session = PeerSession(self, conn, peer, is_offerer, peer_id)
         self.sessions[peer_id] = session
@@ -1681,7 +1714,13 @@ class VideoChatV3_2:
         self.share_btn.configure(state=state)
         self.camera_btn.configure(state=state)
         self.mute_btn.configure(state=state)
-        self.hangup_btn.configure(state=state)
+        # Hang Up doubles as "Close Room" when a room is open but no one's joined yet.
+        if active:
+            self.hangup_btn.configure(state="normal", text="Hang Up")
+        elif self.room_open:
+            self.hangup_btn.configure(state="normal", text="Close Room")
+        else:
+            self.hangup_btn.configure(state="disabled", text="Hang Up")
         # Request/Release control: only meaningful while viewing a shared screen.
         viewing_share = any(s.remote_sharing for s in self.sessions.values())
         controlling = any(s.controlling for s in self.sessions.values())
@@ -2034,6 +2073,9 @@ class VideoChatV3_2:
 
     # ------------------------------------------------------------- hang up
     def hangup(self):
+        # Ends whatever is active: a live call AND/OR an open (waiting) room.
+        had_call = bool(self.sessions)
+        self.room_open = False
         for session in list(self.sessions.values()):
             if session.sock:
                 try:
@@ -2041,6 +2083,10 @@ class VideoChatV3_2:
                 except Exception:
                     pass
             session.teardown("You hung up.")
+        if not had_call:
+            # Only an open room was active -> nothing to tear down; just close it.
+            self.set_status(f"Room closed.  Listening on port {self.port}.")
+            self._update_controls()
 
     # ------------------------------------------------------------- misc
     def _safe_close(self, sock):
