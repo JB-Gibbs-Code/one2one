@@ -1131,14 +1131,20 @@ class VideoChatV3_2:
         win = tk.Toplevel(self.root)
         win.title("New contact" if is_new else "Edit contact")
         win.transient(self.root); win.grab_set()
+        win.geometry("560x300")
+        win.minsize(420, 260)
         frm = ttk.Frame(win, padding=12); frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)   # let the entry column stretch with the window
         fields = [("Name", "name"), ("Nickname", "nick"), ("Email", "email"),
-                  ("LAN IP", "lan_ip"), ("Public IP", "public_ip"), ("Port", "port")]
+                  ("LAN IP", "lan_ip"), ("Public IP", "public_ip"), ("Port", "port"),
+                  ("Web link (optional)", "web_base")]
         edit_vars = {}
         for r, (lab, key) in enumerate(fields):
             ttk.Label(frm, text=lab + ":").grid(row=r, column=0, sticky="e", pady=3, padx=(0, 6))
             v = tk.StringVar(value=str(profile.get(key, "")))
-            ttk.Entry(frm, textvariable=v, width=32).grid(row=r, column=1, sticky="w", pady=3)
+            # sticky="ew" + the column weight above makes each box grow when you
+            # drag the window wider (so a long Web link URL is fully visible).
+            ttk.Entry(frm, textvariable=v, width=40).grid(row=r, column=1, sticky="ew", pady=3)
             edit_vars[key] = v
 
         def do_save():
@@ -1223,7 +1229,7 @@ class VideoChatV3_2:
                 "Your Public IP isn't set yet. Right-click your own contact → Edit to set it.")
             return
         port = me.get("port") or PORT_DEFAULT
-        link = self._make_link(host, port, myname, me.get("nick", ""), me.get("email", ""))
+        link = self._make_email_link(host, port, myname, me.get("nick", ""), me.get("email", ""))
         when = (datetime.datetime.now() + datetime.timedelta(hours=1)).strftime("%A %I:%M %p")
         subject = f"Video call with {myname}?"
         body = (f"Hi,\n\nWant to video chat? Proposed time: {when} (change it as you like).\n\n"
@@ -1234,10 +1240,9 @@ class VideoChatV3_2:
         # webmail is chosen from the "This is me" profile's email domain, so it's
         # Gmail for jason...@gmail.com and Outlook/Hotmail for ...@hotmail.com.
         url = self._webmail_compose_url(me.get("email", ""), to, subject, body)
-        # Heads-up first (OK button), then open the compose page.
-        messagebox.showinfo("Email",
-            "Make sure you're signed into your webmail in your browser.\n\n"
-            f"Click OK to open a new email to {profile.get('name','this contact')}.")
+        # Heads-up (once, with "don't show again"); then open the compose page.
+        if not self._email_heads_up(profile.get("name", "this contact")):
+            return
         try:
             webbrowser.open(url, new=1)   # new=1 -> new window
             self.set_status(f"Opened an email to {profile.get('name','?')} in your browser.")
@@ -1265,6 +1270,47 @@ class VideoChatV3_2:
         q = urllib.parse.urlencode({"host": host, "port": port, "name": name,
                                     "nick": nick, "email": email})
         return f"{URL_SCHEME}://call?{q}"
+
+    def _make_email_link(self, host, port, name, nick="", email=""):
+        """The link used in the email body. If you set a 'Web link' on your own
+        profile (a GitHub Pages redirect page), use that https URL -- webmail makes
+        https links clickable and the page bounces to one2one://. Otherwise fall
+        back to the raw one2one:// link (copy/paste in webmail)."""
+        params = urllib.parse.urlencode({"host": host, "port": port, "name": name,
+                                         "nick": nick, "email": email})
+        base = ((self.self_profile() or {}).get("web_base") or "").strip()
+        if base:
+            joiner = "&" if "?" in base else "?"
+            return base + joiner + params
+        return f"{URL_SCHEME}://call?{params}"
+
+    def _email_heads_up(self, name):
+        """Return True to proceed. One-time reminder with OK + 'don't show again'."""
+        if not self.settings.get("email_reminder", True):
+            return True
+        win = tk.Toplevel(self.root); win.title("Email")
+        win.transient(self.root); win.grab_set()
+        frm = ttk.Frame(win, padding=14); frm.pack(fill="both", expand=True)
+        ttk.Label(frm, justify="left", text=(
+            "Make sure you're signed into your webmail in your browser.\n\n"
+            f"Click OK to open a new email to {name}.")).pack(anchor="w")
+        dont = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm, text="Don't show this again", variable=dont).pack(
+            anchor="w", pady=(10, 0))
+        res = {"ok": False}
+
+        def _ok():
+            res["ok"] = True
+            if dont.get():
+                self.settings["email_reminder"] = False
+                save_settings(self.settings)
+            win.destroy()
+
+        br = ttk.Frame(frm); br.pack(pady=(12, 0))
+        ttk.Button(br, text="OK", command=_ok).pack(side="left")
+        ttk.Button(br, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+        win.wait_window()
+        return res["ok"]
 
     # --------------------------------------------- one2one:// link handling
     def _dispatch_url(self, url):
