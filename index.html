@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One_to_one — Join call</title>
+<style>
+  body { font-family: "Segoe UI", Arial, sans-serif; text-align: center;
+         padding: 48px 20px; color: #1a1a1a; background: #f4f5f7; }
+  .card { max-width: 440px; margin: 0 auto; background: #fff; border-radius: 12px;
+          padding: 28px; box-shadow: 0 2px 14px rgba(0,0,0,.12); }
+  h2 { color: #1f4e79; margin: 0 0 10px; }
+  a.btn { display: inline-block; margin-top: 14px; padding: 10px 20px;
+          background: #1f4e79; color: #fff; text-decoration: none; border-radius: 8px; }
+  .muted { color: #777; font-size: 13px; margin-top: 16px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Joining the call…</h2>
+    <p id="msg">Opening One_to_one on your computer.</p>
+    <a id="direct" class="btn" href="#">Open the call</a>
+    <p class="muted">If nothing happens, make sure One_to_one is installed and has
+      been run once on this computer, then click “Open the call”.</p>
+  </div>
+<script>
+  // Forward this page's query string (host, port, name, nick, email) to the
+  // desktop app's custom scheme. Webmail makes THIS https link clickable; the
+  // browser then hands the one2one:// target to the installed app.
+  var target = "one2one://call" + (location.search || "");
+  document.getElementById("direct").href = target;
+  // Auto-launch shortly after load (a click already happened to get here).
+  setTimeout(function () { window.location.href = target; }, 400);
+</script>
+</body>
+</html>
