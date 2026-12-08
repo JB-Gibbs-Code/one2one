@@ -342,6 +342,10 @@ class CameraScreenTrack(VideoStreamTrack if HAVE_AIORTC else object):
             ok, bgr = self.cap.read()
             if ok:
                 img = cv2.cvtColor(cv2.resize(bgr, (640, 480)), cv2.COLOR_BGR2RGB)
+                # Stash the camera frame so the UI can show a local self-view
+                # (the split screen / PiP). Only the camera, never the screen.
+                try: self.app._local_cam_np = img
+                except Exception: pass
         # Camera off (and not screen-sharing) -> send a black frame, so the
         # stream stays alive and synced but shows no video. Audio is separate.
         if img is None and np is not None:
@@ -643,15 +647,24 @@ class VideoChatV3_2:
         self._next_id = 1
 
         self.sharing_screen = False
-        self.camera_on = True
+        self.camera_on = False   # default camera OFF at startup (click Camera On)
         self.muted = False
         self.room_open = False   # "room of one": auto-accept incoming while True
+        self.always_on = False   # keep running in the tray / start with Windows
 
         # v4 remote-control plumbing
         self.mouse = _MouseController() if HAVE_PYNPUT else None
         self.keyboard = _KeyboardController() if HAVE_PYNPUT else None
         self.share_region = None     # (left, top, width, height) of the shared monitor
         self.pointer_overlay = None  # lazy (Toplevel, Canvas) showing their cursor
+        # local self-view preview (shown while a room is open, before anyone joins)
+        self._preview_cap = None
+        self._preview_on = False
+        self.preview_label = None
+        self._preview_imgtk = None
+        self._local_cam_np = None     # latest local camera frame (for self-view)
+        self._last_full_disp = None   # drawn rect of the full-screen surface
+        self._share_border = None     # green monitor border while sharing
 
         self.local_ip = get_local_ip()
         self.public_ip = None
@@ -676,13 +689,12 @@ class VideoChatV3_2:
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._pump_video()
+        self._compose_video()
         self._apply_self_identity()
         self._refresh_profiles()
 
         # Best-effort OS integration (never fatal): click-to-call link + autostart.
         self._register_url_scheme()
-        self._set_autostart(True)
         self._start_tray()
         threading.Thread(target=self._control_loop, daemon=True).start()
 
@@ -696,9 +708,11 @@ class VideoChatV3_2:
         threading.Thread(target=self._fetch_public_ip, daemon=True).start()
         threading.Thread(target=self._listen_loop, daemon=True).start()
 
-        # If launched from a one2one:// link, act on it once we're up.
+        # If launched from a one2one:// link, act on it; otherwise ask how to start.
         if self.launch_url:
             self.root.after(900, lambda: self._dispatch_url(self.launch_url))
+        else:
+            self.root.after(500, self._startup_choice)
 
     def _run_loop(self):
         asyncio.set_event_loop(self.loop)
@@ -743,10 +757,10 @@ class VideoChatV3_2:
                  font=("Segoe UI", 8), padx=10, pady=3, relief="groove", bd=1).pack(fill="x", padx=8)
 
         # ---- bottom control bar (Zoom/Teams-style) ---------------------------
-        btns = ttk.Frame(self.root, padding=(8, 6)); btns.pack(fill="x", side="bottom")
+        btns = ttk.Frame(self.root, padding=(8, 6)); btns.pack(fill="x")
         self.share_btn = ttk.Button(btns, text="Share Screen", command=self.toggle_screen, state="disabled")
         self.share_btn.pack(side="left")
-        self.camera_btn = ttk.Button(btns, text="Camera Off", command=self.toggle_camera, state="disabled")
+        self.camera_btn = ttk.Button(btns, text="Camera On", command=self.toggle_camera, state="disabled")
         self.camera_btn.pack(side="left", padx=4)
         self.mute_btn = ttk.Button(btns, text="Mute", command=self.toggle_mute, state="disabled")
         self.mute_btn.pack(side="left", padx=4)
@@ -773,6 +787,20 @@ class VideoChatV3_2:
         self.stage_hint = tk.Label(self.stage, text="(remote video appears here)",
                                    bg="#101317", fg="#888")
         self.stage_hint.place(relx=0.5, rely=0.5, anchor="center")
+        # Composition surfaces (placed/hidden each frame by _compose_video):
+        self.v_full = tk.Label(self.stage, bg="#101317", fg="#888", bd=0)
+        self.v_left = tk.Label(self.stage, bg="#0b0d10", fg="#888", bd=0)
+        self.v_right = tk.Label(self.stage, bg="#0b0d10", fg="#888", bd=0)
+        self.pip = tk.Frame(self.stage, bg="#000000", bd=1, relief="solid")
+        self.pip_a = tk.Label(self.pip, bg="#000000", fg="#ddd", font=("Segoe UI", 8))
+        self.pip_a.pack(fill="both", expand=True)
+        # Remote-control / pointer input happens over the shared screen (v_full).
+        self.v_full.bind("<Motion>", self._on_tile_motion)
+        self.v_full.bind("<Button-1>", lambda e: self._on_tile_click(e, "left", True))
+        self.v_full.bind("<ButtonRelease-1>", lambda e: self._on_tile_click(e, "left", False))
+        self.v_full.bind("<Button-3>", lambda e: self._on_tile_click(e, "right", True))
+        self.v_full.bind("<ButtonRelease-3>", lambda e: self._on_tile_click(e, "right", False))
+        self.v_full.bind("<MouseWheel>", self._on_tile_wheel)
         self.split.add(self.stage, minsize=420, stretch="always")
 
         # right pane: contacts on top, chat filling the rest
@@ -1225,6 +1253,7 @@ class VideoChatV3_2:
         self.set_status("Room OPEN — the other person joins automatically when they "
                         "click your link or Call you. (Press “Close Room” to stop.)")
         self._update_controls()
+        self._start_self_preview()   # show your own camera while you wait
 
     def _email_selected(self):
         p = self._selected_profile()
@@ -1404,7 +1433,8 @@ class VideoChatV3_2:
         return {"name": me.get("name") or self.name_var.get() or "Me",
                 "nick": me.get("nick", ""),
                 "email": me.get("email", ""),
-                "public_ip": me.get("public_ip") or self.public_ip or ""}
+                "public_ip": me.get("public_ip") or self.public_ip or "",
+                "token": me.get("token", 0)}
 
     # -------------------------------------------- OS integration (best-effort)
     def _register_url_scheme(self):
@@ -1527,6 +1557,8 @@ class VideoChatV3_2:
 
     def _real_quit(self):
         self.listen_on = False
+        self._stop_self_preview()
+        self._hide_share_border()
         try:
             if self._tray:
                 self._tray.stop()
@@ -1609,7 +1641,7 @@ class VideoChatV3_2:
                 self._safe_close(conn); return
             self._upsert_peer(info, addr[0])   # autosave-on-connect
             peer = info.get("nick") or name
-            self._enter_call(conn, peer=peer, is_offerer=False)
+            self._enter_call(conn, peer=peer, is_offerer=False, peer_info=info)
         else:
             try: send_frame(conn, T_BYE, b"declined")
             except Exception: pass
@@ -1666,7 +1698,7 @@ class VideoChatV3_2:
                     info = {}
                 peer = info.get("nick") or info.get("name") or display
                 self._upsert_peer(info, host)   # autosave-on-connect
-                self._enter_call(conn, peer=peer, is_offerer=True)
+                self._enter_call(conn, peer=peer, is_offerer=True, peer_info=info)
             else:
                 reason = fr[1].decode("utf-8", "replace") or "declined"
                 self.set_status(f"{display} {reason} the call." if reason in ("declined", "busy")
@@ -1676,24 +1708,25 @@ class VideoChatV3_2:
             self.set_status(f"Call failed: {e}"); self._safe_close(conn)
 
     # ------------------------------------------------------------- session mgmt
-    def _enter_call(self, conn, peer, is_offerer):
+    def _enter_call(self, conn, peer, is_offerer, peer_info=None):
         if self.at_capacity():
             try: send_frame(conn, T_BYE, b"busy")
             except Exception: pass
             self._safe_close(conn); return
 
         self.room_open = False   # a joiner arrived -> the open room is now in use
+        self._stop_self_preview()   # release the camera so the call can use it
         peer_id = self._next_id; self._next_id += 1
         session = PeerSession(self, conn, peer, is_offerer, peer_id)
+        pi = peer_info or {}
+        session.peer_token = pi.get("token", 0)      # for left/right ordering
+        session.peer_email = pi.get("email", "")
+        session.peer_name = pi.get("name", peer)
+        session._last_remote = None
         self.sessions[peer_id] = session
 
         self.log("system", f"Connected to {peer}. Negotiating video/audio…")
-        if MAX_PEERS == 1:
-            self.set_status(f"In call with {peer}.")
-        else:
-            self.set_status(f"In call — {len(self.sessions)} peer(s).")
-
-        self.root.after(0, lambda: self._make_tile(session))
+        self.set_status(f"In call with {peer}.")
         self.root.after(0, self._update_controls)
         session.start()
 
@@ -1702,18 +1735,33 @@ class VideoChatV3_2:
         session.controlling = False
         session.being_controlled = False
         self._hide_overlay()
+        self._hide_share_border()
+        self.sharing_screen = False
         self.root.after(0, self._unbind_control_keys)
         tail = f"  Listening on port {self.port}."
         self.set_status(reason + tail)
-        self.root.after(0, lambda: self._remove_tile(session))
         self.root.after(0, self._update_controls)
 
     def _update_controls(self):
         active = self.any_active()
         state = "normal" if active else "disabled"
+        # Camera + Mute are usable during a call AND while a room is open (solo
+        # preview / pre-set); Share + Control need a connected peer, so they stay
+        # disabled until someone joins.
+        solo_ok = "normal" if (active or self.room_open) else "disabled"
         self.share_btn.configure(state=state)
-        self.camera_btn.configure(state=state)
-        self.mute_btn.configure(state=state)
+        self.camera_btn.configure(state=solo_ok)
+        self.mute_btn.configure(state=solo_ok)
+        # Share button label shows who (if anyone) is sharing.
+        session0 = next(iter(self.sessions.values()), None)
+        me0 = self.self_profile() or {}
+        myname = me0.get("nick") or me0.get("name") or "You"
+        if self.sharing_screen:
+            self.share_btn.configure(text=f"Share Screen [on - {myname}]")
+        elif session0 is not None and session0.remote_sharing:
+            self.share_btn.configure(text=f"Share Screen [on - {session0.name}]")
+        else:
+            self.share_btn.configure(text="Share Screen [off]")
         # Hang Up doubles as "Close Room" when a room is open but no one's joined yet.
         if active:
             self.hangup_btn.configure(state="normal", text="Hang Up")
@@ -1733,39 +1781,180 @@ class VideoChatV3_2:
         being = any(s.being_controlled for s in self.sessions.values())
         self.stopctl_btn.configure(state="normal" if being else "disabled")
         if not active:
-            self.share_btn.configure(text="Share Screen")
-            self.camera_btn.configure(text="Camera Off")
+            self.share_btn.configure(text="Share Screen [off]")
+            self.camera_btn.configure(text="Camera On")
             self.mute_btn.configure(text="Mute")
             self.sharing_screen = False
-            self.camera_on = True
+            self.camera_on = False
             self.muted = False
             self.share_region = None
             self._hide_overlay()
 
     # ------------------------------------------------------------- video pump
-    def _pump_video(self):
-        for session in list(self.sessions.values()):
+    def _compose_video(self):
+        """One loop drives all video layouts: solo preview, split (two cameras
+        ordered by id), and screen-share (shared screen fills, cameras in a PiP)."""
+        in_call = self.any_active()
+        session = next(iter(self.sessions.values()), None)
+
+        # --- local camera frame (preview cap when idle; track stash when in call)
+        if (not in_call and self._preview_on and self._preview_cap is not None
+                and self.camera_on):
             try:
-                pil = session.remote_q.get_nowait()
+                ok, bgr = self._preview_cap.read()
+                if ok:
+                    self._local_cam_np = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            except Exception:
+                pass
+        local_pil = None
+        if self.camera_on and self._local_cam_np is not None and Image is not None:
+            try:
+                local_pil = Image.fromarray(self._local_cam_np)
+            except Exception:
+                local_pil = None
+
+        # --- remote frame (keep the last one between ticks) ---
+        remote_pil = None
+        if session is not None:
+            try:
+                remote_pil = session.remote_q.get_nowait()
             except queue.Empty:
-                pil = None
-            if pil is not None and ImageTk is not None and session.tile_label is not None:
-                lbl = session.tile_label
-                w = lbl.winfo_width() or 640
-                h = lbl.winfo_height() or 480
-                pil = pil.copy(); pil.thumbnail((max(w, 100), max(h, 100)))
-                dw, dh = pil.size
-                off_x = max(0, (w - dw) // 2); off_y = max(0, (h - dh) // 2)
-                session._disp = (off_x, off_y, dw, dh)   # for accurate pointer mapping
-                session._imgtk = ImageTk.PhotoImage(pil)
-                lbl.configure(image=session._imgtk, text="")
-        self.root.after(33, self._pump_video)
+                remote_pil = None
+            if remote_pil is not None:
+                session._last_remote = remote_pil
+            else:
+                remote_pil = getattr(session, "_last_remote", None)
+
+        # --- pick a layout mode ---
+        i_share = self.sharing_screen
+        peer_share = bool(session and session.remote_sharing)
+        if in_call and (i_share or peer_share):
+            mode = "share"
+        elif in_call:
+            mode = "split"
+        elif self._preview_on or self.room_open:
+            mode = "solo"
+        else:
+            mode = "idle"
+
+        self._render_video(mode, session, local_pil, remote_pil)
+        self.root.after(40, self._compose_video)
+
+    @staticmethod
+    def _order_key(token, email, name):
+        try:
+            t = int(token)
+        except Exception:
+            t = 999
+        return (t, (email or "").lower(), (name or "").lower())
+
+    def _blit(self, label, pil, placeholder=""):
+        """Stretch a PIL image to FILL the label (grows/shrinks with the window,
+        no black bars); remember the rect for v_full pointer mapping."""
+        if pil is None or ImageTk is None:
+            label.configure(image="", text=placeholder)
+            label._imgref = None
+            return
+        w = max(1, label.winfo_width() or 320)
+        h = max(1, label.winfo_height() or 240)
+        try:
+            im = pil.resize((w, h), Image.BILINEAR)   # fill/stretch to the area
+        except Exception:
+            im = pil
+        imgtk = ImageTk.PhotoImage(im)
+        label._imgref = imgtk            # keep a reference so it isn't GC'd
+        label.configure(image=imgtk, text="")
+        if label is self.v_full:
+            self._last_full_disp = (0, 0, w, h)   # image fills the whole surface
+
+    def _render_video(self, mode, session, local_pil, remote_pil):
+        for w in (self.v_full, self.v_left, self.v_right, self.pip):
+            try: w.place_forget()
+            except Exception: pass
+
+        if mode == "idle":
+            self.stage_hint.place(relx=0.5, rely=0.5, anchor="center")
+            return
+        self.stage_hint.place_forget()
+
+        if mode == "solo":
+            self.v_full.place(x=0, y=0, relwidth=1, relheight=1)
+            self._blit(self.v_full, local_pil, placeholder="(camera off)")
+            return
+
+        if mode == "split":
+            # Lower id (token, then email/name) goes on the LEFT — same on both
+            # screens, so you're always on the left and your peer on the right.
+            me = self.self_profile() or {}
+            my_key = self._order_key(me.get("token"), me.get("email"), me.get("name"))
+            pk = self._order_key(getattr(session, "peer_token", 0),
+                                 getattr(session, "peer_email", ""),
+                                 getattr(session, "peer_name", session.name))
+            if my_key <= pk:
+                left_img, left_ph = local_pil, "You"
+                right_img, right_ph = remote_pil, session.name
+            else:
+                left_img, left_ph = remote_pil, session.name
+                right_img, right_ph = local_pil, "You"
+            self.v_left.place(x=0, y=0, relwidth=0.5, relheight=1)
+            self.v_right.place(relx=0.5, y=0, relwidth=0.5, relheight=1)
+            self._blit(self.v_left, left_img, placeholder=left_ph)
+            self._blit(self.v_right, right_img, placeholder=right_ph)
+            return
+
+        if mode == "share":
+            # Shared screen (the remote stream when the peer shares) fills the
+            # area; the cameras shrink to a ~2x1.75in PiP bottom-right.
+            self.v_full.place(x=0, y=0, relwidth=1, relheight=1)
+            self._blit(self.v_full, remote_pil, placeholder="(waiting for shared screen…)")
+            if session is not None:
+                session._disp = self._last_full_disp   # for pointer/control mapping
+            self.pip.place(relx=1.0, rely=1.0, anchor="se", x=-10, y=-10,
+                           width=200, height=168)
+            if self.sharing_screen:
+                self.pip_a.configure(image="", text="(you — sharing your screen)")
+                self.pip_a._imgref = None
+            elif local_pil is not None:
+                self._blit(self.pip_a, local_pil, placeholder="You")
+            else:
+                self.pip_a.configure(image="", text="You")
+                self.pip_a._imgref = None
+            return
+
+    # ------------------------------------------------- local self-view preview
+    def _start_self_preview(self):
+        """Open the camera for the local self-view while a room is open (before a
+        call). _compose_video renders the frames; the camera is released again the
+        moment a call starts (the WebRTC track then owns it)."""
+        if self.any_active() or cv2 is None or Image is None or ImageTk is None:
+            return
+        if self._preview_cap is None:
+            try:
+                cap = cv2.VideoCapture(0)
+                if not cap.isOpened():
+                    cap.release(); return
+                self._preview_cap = cap
+            except Exception:
+                self._preview_cap = None
+                return
+        self._preview_on = True
+
+    def _stop_self_preview(self):
+        self._preview_on = False
+        if self._preview_cap is not None:
+            try:
+                self._preview_cap.release()
+            except Exception:
+                pass
+            self._preview_cap = None
 
     # ------------------------------------------------------------- chat / toggles
     def send_text(self):
         msg = self.msg_var.get().strip()
-        if not msg or not self.any_active():
+        if not msg:
             return
+        # Send to any connected peer; if none (e.g. open room / solo test), just
+        # echo locally so you can type and test the chat.
         for session in list(self.sessions.values()):
             session.send_tcp(T_TEXT, msg.encode("utf-8"))
         self.log("me", msg); self.msg_var.set("")
@@ -1774,11 +1963,13 @@ class VideoChatV3_2:
         if mss is None:
             messagebox.showinfo("Screen share", "Install 'mss':  pip install mss"); return
         self.sharing_screen = not self.sharing_screen
-        self.share_btn.configure(text="Stop Sharing" if self.sharing_screen else "Share Screen")
         if self.sharing_screen:
             self.share_region = self._shared_monitor_region()
+            self._local_cam_np = None        # camera is busy with the screen now
+            self._show_share_border()         # green border = this monitor is shared
         else:
             self.share_region = None
+            self._hide_share_border()
             # Stopping the share ends any control of my screen and hides overlay.
             for s in list(self.sessions.values()):
                 if s.being_controlled:
@@ -1927,8 +2118,9 @@ class VideoChatV3_2:
             return None
         return (nx, ny)
 
-    def _on_tile_motion(self, session, e):
-        if not session.remote_sharing:
+    def _on_tile_motion(self, e):
+        session = next(iter(self.sessions.values()), None)
+        if session is None or not session.remote_sharing:
             return
         now = time.time()
         if now - session._last_send < 0.03:   # throttle ~30/s
@@ -1943,8 +2135,9 @@ class VideoChatV3_2:
         else:
             session.send_tcp(T_POINTER, json.dumps({"nx": nx, "ny": ny}).encode("utf-8"))
 
-    def _on_tile_click(self, session, e, button, down):
-        if not session.controlling:
+    def _on_tile_click(self, e, button, down):
+        session = next(iter(self.sessions.values()), None)
+        if session is None or not session.controlling:
             return
         nm = self._map_to_tile(session, e)
         if nm is None:
@@ -1954,11 +2147,44 @@ class VideoChatV3_2:
             {"kind": "down" if down else "up", "button": button,
              "nx": nx, "ny": ny}).encode("utf-8"))
 
-    def _on_tile_wheel(self, session, e):
-        if not session.controlling:
+    def _on_tile_wheel(self, e):
+        session = next(iter(self.sessions.values()), None)
+        if session is None or not session.controlling:
             return
         dy = 1 if getattr(e, "delta", 0) > 0 else -1
         session.send_tcp(T_INPUT, json.dumps({"kind": "scroll", "dy": dy}).encode("utf-8"))
+
+    # ------------------------------------------- "you are sharing" monitor border
+    def _show_share_border(self):
+        """Draw a green border around the whole monitor so you can tell it's being
+        shared even with One_to_one minimized. Four thin always-on-top strips."""
+        self._hide_share_border()
+        try:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            t = 6
+            color = "#17c964"   # green = you are sharing
+            bars = []
+            for (x, y, w, h) in [(0, 0, sw, t), (0, sh - t, sw, t),
+                                 (0, 0, t, sh), (sw - t, 0, t, sh)]:
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                try: win.attributes("-alpha", 0.9)
+                except Exception: pass
+                win.configure(bg=color)
+                win.geometry(f"{w}x{h}+{x}+{y}")
+                bars.append(win)
+            self._share_border = bars
+        except Exception:
+            self._share_border = None
+
+    def _hide_share_border(self):
+        if self._share_border:
+            for win in self._share_border:
+                try: win.destroy()
+                except Exception: pass
+        self._share_border = None
 
     def _bind_control_keys(self):
         # While controlling, keystrokes go to the remote machine. (This also
@@ -2076,6 +2302,9 @@ class VideoChatV3_2:
         # Ends whatever is active: a live call AND/OR an open (waiting) room.
         had_call = bool(self.sessions)
         self.room_open = False
+        self._stop_self_preview()
+        self._hide_share_border()
+        self.sharing_screen = False
         for session in list(self.sessions.values()):
             if session.sock:
                 try:
@@ -2095,14 +2324,72 @@ class VideoChatV3_2:
         except Exception:
             pass
 
-    def on_close(self):
-        # With a tray icon, closing hides to tray and keeps listening (so a
-        # clicked link can still ring you). Quit fully from the tray menu.
+    def _startup_choice(self):
+        """Ask how to start: a single session, or an always-on open line."""
+        win = tk.Toplevel(self.root); win.title("Starting One_to_one")
+        win.transient(self.root); win.grab_set()
+        frm = ttk.Frame(win, padding=16); frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Starting One_to_one — how do you want to run?",
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(frm, justify="left", foreground="#555", text=(
+            "•  One session — just open the app to make or take a single call.\n\n"
+            "•  Open line (always-on ringer) — open your room now and stay available:\n"
+            "    whoever clicks your link or Calls you joins automatically, and the app\n"
+            "    keeps running in the system tray and starts with Windows.")).pack(
+            anchor="w", pady=(8, 14))
+        br = ttk.Frame(frm); br.pack()
+
+        def one():
+            self.always_on = False
+            win.destroy()
+
+        def openline():
+            win.destroy()
+            self._open_persistent()
+
+        ttk.Button(br, text="One session", command=one, width=16).pack(side="left", padx=6)
+        ttk.Button(br, text="Open line (always-on)", command=openline,
+                   width=22).pack(side="left", padx=6)
+
+    def _open_persistent(self):
+        self.always_on = True
+        self._set_autostart(True)
+        self._open_my_room()
+
+    def _close_end_call(self):
+        try: self.hangup()
+        except Exception: pass
+        self.always_on = True
         if self._tray is not None:
             self._hide_window()
-            self.set_status("Minimized to tray — still listening. (Tray icon → Quit to exit.)")
-            return
+            self.set_status("Running in the tray — still listening for calls.")
+        else:
+            self.set_status("Call ended — still running and listening. "
+                            "(pystray not installed, so the window stays open.)")
+
+    def _close_end_program(self):
+        self._set_autostart(False)   # don't relaunch at Windows startup
         self._real_quit()
+
+    def on_close(self):
+        """Ask: end the call (keep running) or end the program."""
+        win = tk.Toplevel(self.root); win.title("Close One_to_one")
+        win.transient(self.root); win.grab_set()
+        frm = ttk.Frame(win, padding=16); frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Close One_to_one", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(frm, justify="left", foreground="#555", text=(
+            "•  End call — hang up any call but keep the program running and\n"
+            "    listening (in the system tray) so you can still receive calls.\n\n"
+            "•  End program — fully quit and stop receiving (also removes it from\n"
+            "    the tray and from starting with Windows).")).pack(
+            anchor="w", pady=(8, 14))
+        br = ttk.Frame(frm); br.pack()
+        ttk.Button(br, text="End call (keep running)",
+                   command=lambda: (win.destroy(), self._close_end_call()),
+                   width=24).pack(side="left", padx=6)
+        ttk.Button(br, text="End program (quit)",
+                   command=lambda: (win.destroy(), self._close_end_program()),
+                   width=22).pack(side="left", padx=6)
 
 
 def _extract_url(argv):
